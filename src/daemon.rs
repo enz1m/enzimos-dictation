@@ -321,6 +321,10 @@ impl Daemon {
                     });
                     return "listening".into();
                 }
+                Ok(None) if streaming::models_missing() => {
+                    self.feedback.show(State::DownloadSpeech);
+                    return "download-speech".into();
+                }
                 Ok(None) => {}
                 Err(error) => {
                     Failure {

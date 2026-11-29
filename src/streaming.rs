@@ -6,6 +6,15 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+pub(crate) fn models_missing() -> bool {
+    let launcher = std::path::Path::new("/usr/lib/enzimos-inference/streaming-speech/launch");
+    launcher.is_file()
+        && std::process::Command::new(launcher)
+            .arg("--ready")
+            .status()
+            .is_ok_and(|status| status.code() == Some(1))
+}
+
 pub(crate) struct Control(UnixStream);
 
 pub(crate) enum Progress {

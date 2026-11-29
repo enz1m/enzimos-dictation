@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum State {
     Idle,
     Permission,
+    DownloadSpeech,
     Listening,
     Transcribing,
     Inserted,
@@ -22,6 +23,7 @@ impl State {
         match self {
             Self::Idle => b"idle\n",
             Self::Permission => b"permission\n",
+            Self::DownloadSpeech => b"download-speech\n",
             Self::Listening => b"listening\n",
             Self::Transcribing => b"transcribing\n",
             Self::Inserted => b"inserted\n",
