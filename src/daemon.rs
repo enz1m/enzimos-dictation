@@ -321,7 +321,10 @@ impl Daemon {
                     });
                     return "listening".into();
                 }
-                Ok(None) if streaming::models_missing() => {
+                Ok(None)
+                    if streaming::models_missing()
+                        && transcribe::model(None, &self.config.inference).is_err() =>
+                {
                     self.feedback.show(State::DownloadSpeech);
                     return "download-speech".into();
                 }

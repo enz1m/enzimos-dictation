@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 pkgname=enzimos-dictation
 pkgver=0.1.0
-pkgrel=8
+pkgrel=10
 pkgdesc='enzimOS Voice Typing with Wayland insertion and clipboard delivery'
 arch=('x86_64')
 url='https://github.com/enz1m/enzimos-dictation'
