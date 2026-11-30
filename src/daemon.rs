@@ -16,6 +16,7 @@ const PAUSE: Duration = Duration::from_millis(1500);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(40);
 const PAUSE_INTERVAL: Duration = Duration::from_millis(200);
 const MIC_TIMEOUT: Duration = Duration::from_secs(2);
+const NO_SPEECH: Duration = Duration::from_secs(8);
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 enum Phase {
@@ -31,6 +32,7 @@ struct StreamingTake {
     started: Instant,
     hands_free: bool,
     finishing: bool,
+    speech: wav::SpeechWait,
     control: streaming::Control,
 }
 
@@ -81,6 +83,7 @@ pub(crate) fn run(config: &Config) -> Result<(), String> {
         phase: Phase::Idle,
         pause: wav::Pause::new(PAUSE),
         next_pause: Instant::now(),
+        speech: wav::SpeechWait::new(Instant::now(), NO_SPEECH),
         feedback: Feedback::default(),
         deliverer,
         events,
@@ -96,6 +99,7 @@ struct Daemon {
     phase: Phase,
     pause: wav::Pause,
     next_pause: Instant,
+    speech: wav::SpeechWait,
     feedback: Feedback,
     deliverer: Deliverer,
     events: Sender<Event>,
@@ -111,6 +115,12 @@ impl Daemon {
                 .saturating_duration_since(Instant::now())
                 .min(LEVEL_INTERVAL),
                 Phase::Asking(deadline) => deadline.saturating_duration_since(Instant::now()),
+                Phase::Streaming(take) if take.hands_free && !take.finishing => take
+                    .speech
+                    .deadline()
+                    .map_or(Duration::from_secs(3600), |deadline| {
+                        deadline.saturating_duration_since(Instant::now())
+                    }),
                 _ => Duration::from_secs(3600),
             };
             match rx.recv_timeout(wait) {
@@ -127,6 +137,7 @@ impl Daemon {
                     {
                         match progress {
                             streaming::Progress::Peak(peak) => {
+                                take.speech.observe(peak);
                                 self.feedback.level(wav::level(peak));
                             }
                             streaming::Progress::Finalizing => {
@@ -155,6 +166,12 @@ impl Daemon {
             let _ = self.command(Command::Deny);
             return;
         }
+        if let Phase::Streaming(take) = &self.phase {
+            if take.hands_free && !take.finishing && take.speech.expired(Instant::now()) {
+                let _ = self.streaming_command(Command::Stop);
+            }
+            return;
+        }
         let Phase::Listening(recording, hands_free) = &mut self.phase else {
             return;
         };
@@ -165,6 +182,11 @@ impl Daemon {
             self.feedback.show(State::NoMicrophone);
             return;
         }
+        if let Some(peak) = peak {
+            self.speech.observe(peak);
+        }
+        // Finishing rather than discarding lets a quiet speaker's words still be recognised.
+        let unheard = *hands_free && self.speech.expired(now);
         let mut paused = false;
         if *hands_free && now >= self.next_pause {
             self.next_pause = now + PAUSE_INTERVAL;
@@ -173,7 +195,7 @@ impl Daemon {
                 .is_some_and(|peak| self.pause.observe(peak, now));
         }
         let limit = Duration::from_secs(u64::from(self.config.max_seconds));
-        if paused || recording.started.elapsed() >= limit {
+        if paused || unheard || recording.started.elapsed() >= limit {
             let _ = self.stop();
         } else if let Some(peak) = peak {
             self.feedback.level(wav::level(peak));
@@ -309,6 +331,7 @@ impl Daemon {
                         started: Instant::now(),
                         hands_free,
                         finishing: false,
+                        speech: wav::SpeechWait::new(Instant::now(), NO_SPEECH),
                         control,
                     });
                     self.feedback.show(State::Listening);
@@ -341,6 +364,7 @@ impl Daemon {
         }
         match Recording::start(&self.config.runtime) {
             Ok(recording) => {
+                self.speech = wav::SpeechWait::new(recording.started, NO_SPEECH);
                 self.phase = Phase::Listening(recording, hands_free);
                 self.pause = wav::Pause::new(PAUSE);
                 self.next_pause = Instant::now();

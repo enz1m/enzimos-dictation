@@ -131,6 +131,36 @@ impl Pause {
     }
 }
 
+/// The wait for speech in a hands-free take: it gives up when nothing loud
+/// enough to be speech arrives before the deadline.
+#[derive(Debug)]
+pub(crate) struct SpeechWait {
+    deadline: std::time::Instant,
+    heard: bool,
+}
+
+impl SpeechWait {
+    pub(crate) fn new(started: std::time::Instant, limit: std::time::Duration) -> Self {
+        Self {
+            deadline: started + limit,
+            heard: false,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, peak: u16) {
+        self.heard |= peak >= SPEECH_PEAK;
+    }
+
+    /// When the wait gives up, until speech is heard.
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        (!self.heard).then_some(self.deadline)
+    }
+
+    pub(crate) fn expired(&self, now: std::time::Instant) -> bool {
+        self.deadline().is_some_and(|deadline| now >= deadline)
+    }
+}
+
 /// How loud `peak` sounds, 0 to 100: the square root of its share of full
 /// scale, so speech fills most of a level bar.
 pub(crate) fn level(peak: u16) -> u8 {
@@ -207,5 +237,24 @@ pub(crate) mod tests {
         assert!(!pause.observe(100, at(4700)));
         assert!(!pause.observe(100, at(6000)));
         assert!(pause.observe(100, at(6300)), "1.5 s of quiet after speech");
+    }
+
+    #[test]
+    fn a_hands_free_take_stops_waiting_for_speech_that_never_comes() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        let mut silent = SpeechWait::new(start, Duration::from_secs(8));
+        silent.observe(400);
+        assert!(!silent.expired(at(7900)));
+        assert_eq!(silent.deadline(), Some(at(8000)));
+        assert!(silent.expired(at(8000)));
+
+        let mut spoken = SpeechWait::new(start, Duration::from_secs(8));
+        spoken.observe(400);
+        spoken.observe(9000);
+        assert_eq!(spoken.deadline(), None);
+        assert!(!spoken.expired(at(60_000)), "speech keeps the take open");
     }
 }
