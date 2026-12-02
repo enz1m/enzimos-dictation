@@ -50,7 +50,6 @@ impl Recording {
         use std::io::{Read as _, Seek as _, SeekFrom};
         let mut file = std::fs::File::open(&self.path).ok()?;
         let length = file.metadata().ok()?.len();
-        // 16 kHz, 2 bytes a sample, after the 44-byte header.
         let wanted = (u64::from(crate::wav::RATE) * 2 * window.as_millis() as u64 / 1000) & !1;
         let available = length.saturating_sub(44) & !1;
         let take = wanted.min(available);
@@ -94,8 +93,7 @@ fn interrupt(child: &Child) {
     let Ok(pid) = libc::pid_t::try_from(child.id()) else {
         return;
     };
-    // SAFETY: `pid` names our own child, which has not been waited for, so
-    // the id cannot have been reused; kill(2) has no memory effects.
+    // SAFETY: The child has yet to be reaped, so its PID cannot be reused.
     unsafe {
         libc::kill(pid, libc::SIGINT);
     }

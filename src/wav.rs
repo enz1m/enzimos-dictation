@@ -195,8 +195,6 @@ pub(crate) mod tests {
         wav
     }
 
-    // Speech is sent as one canonical WAV, cut to the limit; silence and
-    // a stray tap are not sent at all; other formats are refused.
     #[test]
     fn a_take_is_sent_canonical_and_bounded_or_not_at_all() {
         let Take::Audio(audio) = prepare(&recorded(2.0, 8000, false), 1).unwrap() else {
@@ -221,8 +219,7 @@ pub(crate) mod tests {
         assert!(prepare(b"not audio", 60).is_err());
     }
 
-    // Hands-free takes end on a pause after speech, not on the quiet
-    // before it, and a word in the middle of the pause restarts it.
+    // Silence counts toward the endpoint only after speech, and another word resets the timer.
     #[test]
     fn a_pause_after_speech_ends_a_hands_free_take() {
         use std::time::{Duration, Instant};

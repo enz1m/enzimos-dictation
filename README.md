@@ -1,10 +1,9 @@
 # enzimOS Dictation
 
 Local speech-to-text for a compatible Wayland desktop.
-Hold **Super + H**, speak, let go: the words are copied and appear where you are typing. Tap
-**Super + H** instead to listen hands-free: the take ends when you pause for
-a short pause after speaking, or at the next press. **Dictation** in the
-app launcher starts a hands-free take the same way. Dictation uses the local
+Hold **Super + H**, speak, and release to copy your words and insert them where
+you are typing. Tap **Super + H** or open **Dictation** from the app launcher to
+listen hands-free. The take ends after a pause in speech or when you tap the shortcut. Dictation uses the local
 streaming English speech service when installed and running. The fallback is
 the local AI service (`enzimos-inference-service`: Whisper base on whisper.cpp by
 default, or Parakeet TDT or Moonshine on sherpa-onnx when chosen) through

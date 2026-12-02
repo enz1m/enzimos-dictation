@@ -287,8 +287,7 @@ impl Daemon {
         match result {
             Ok(()) if take.finishing => "recognising".into(),
             Ok(()) => "listening".into(),
-            // The worker may have finished on a pause before the command arrived.
-            // Its reader reports the final text or a failure.
+            // A pause can finish the worker before a stop request arrives.
             Err(_) => "recognising".into(),
         }
     }

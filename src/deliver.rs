@@ -341,7 +341,6 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            // Offers of what others copied are not read.
             zwlr_data_control_device_v1::Event::Selection { id: Some(offer) }
             | zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
                 offer.destroy();
