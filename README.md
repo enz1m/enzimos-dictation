@@ -9,6 +9,11 @@ the local AI service (`enzimos-inference-service`: Whisper base on whisper.cpp b
 default, or Parakeet TDT or Moonshine on sherpa-onnx when chosen) through
 `enzimos-ai-gateway`; nothing is sent to the cloud.
 
+<p align="center">
+  <a href="docs/screenshots/listening.webp"><img src="docs/screenshots/listening.webp" width="720" alt="The dictation indicator listening at the top of the screen while a note is open in Text"></a>
+  <br><sub>Listening while you type in Text</sub>
+</p>
+
 ```sh
 enzimos-dictation daemon        # one per session (enzimos-dictation.service)
 enzimos-dictation press|release # the dictation key, as the desktop binds it
