@@ -20,7 +20,7 @@ enzimos-dictation press|release # the dictation key, as the desktop binds it
 enzimos-dictation start|stop|toggle|cancel|status  # start and toggle listen hands-free
 ```
 
-The enzimOS desktop starts the service through `enzui-session-ready.target`. A command
+The enzimOS desktop starts the service through `enzimos-session-ready.target`. A command
 starts the daemon when none runs. `$XDG_CONFIG_HOME/enzimos/dictation.json`
 may set an explicit `model` to use the inference service directly. The
 **Streaming English** switch in Settings → Agents → Voice Typing controls
