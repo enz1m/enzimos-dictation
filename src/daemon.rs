@@ -17,6 +17,7 @@ const LEVEL_INTERVAL: Duration = Duration::from_millis(40);
 const PAUSE_INTERVAL: Duration = Duration::from_millis(200);
 const MIC_TIMEOUT: Duration = Duration::from_secs(2);
 const NO_SPEECH: Duration = Duration::from_secs(8);
+const PARTIAL_FLUSH: Duration = Duration::from_millis(450);
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 enum Phase {
@@ -34,6 +35,10 @@ struct StreamingTake {
     finishing: bool,
     speech: wav::SpeechWait,
     control: streaming::Control,
+    committed: String,
+    last_partial: String,
+    partial_at: Option<Instant>,
+    direct_typing: Option<bool>,
 }
 
 struct Failure {
@@ -115,12 +120,22 @@ impl Daemon {
                 .saturating_duration_since(Instant::now())
                 .min(LEVEL_INTERVAL),
                 Phase::Asking(deadline) => deadline.saturating_duration_since(Instant::now()),
-                Phase::Streaming(take) if take.hands_free && !take.finishing => take
-                    .speech
-                    .deadline()
-                    .map_or(Duration::from_secs(3600), |deadline| {
-                        deadline.saturating_duration_since(Instant::now())
-                    }),
+                Phase::Streaming(take) if !take.finishing => {
+                    let now = Instant::now();
+                    let mut wait = Duration::from_secs(3600);
+                    if take.hands_free
+                        && let Some(deadline) = take.speech.deadline()
+                    {
+                        wait = wait.min(deadline.saturating_duration_since(now));
+                    }
+                    if take.direct_typing != Some(false)
+                        && let Some(at) = take.partial_at
+                        && take.last_partial != take.committed
+                    {
+                        wait = wait.min((at + PARTIAL_FLUSH).saturating_duration_since(now));
+                    }
+                    wait
+                }
                 _ => Duration::from_secs(3600),
             };
             match rx.recv_timeout(wait) {
@@ -140,6 +155,13 @@ impl Daemon {
                                 take.speech.observe(peak);
                                 self.feedback.level(wav::level(peak));
                             }
+                            streaming::Progress::Partial(words) => {
+                                if words != take.last_partial {
+                                    take.last_partial = words;
+                                    take.partial_at = Some(Instant::now());
+                                }
+                                commit_streaming_delta(take, &self.deliverer, false);
+                            }
                             streaming::Progress::Finalizing => {
                                 take.finishing = true;
                                 self.feedback.show(State::Transcribing);
@@ -148,11 +170,11 @@ impl Daemon {
                     }
                 }
                 Ok(Event::StreamHeard(id, result)) => {
-                    if matches!(&self.phase, Phase::Streaming(take) if take.id == id) {
-                        self.heard(result.map_err(|detail| Failure {
-                            state: State::Failed,
-                            detail,
-                        }));
+                    if matches!(&self.phase, Phase::Streaming(take) if take.id == id)
+                        && let Phase::Streaming(take) =
+                            std::mem::replace(&mut self.phase, Phase::Idle)
+                    {
+                        self.stream_heard(take, result);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => self.tick(),
@@ -166,8 +188,19 @@ impl Daemon {
             let _ = self.command(Command::Deny);
             return;
         }
-        if let Phase::Streaming(take) = &self.phase {
-            if take.hands_free && !take.finishing && take.speech.expired(Instant::now()) {
+        if let Phase::Streaming(take) = &mut self.phase {
+            let now = Instant::now();
+            if !take.finishing
+                && take.direct_typing != Some(false)
+                && take.last_partial != take.committed
+                && take
+                    .partial_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= PARTIAL_FLUSH)
+            {
+                take.partial_at = None;
+                commit_streaming_delta(take, &self.deliverer, true);
+            }
+            if take.hands_free && !take.finishing && take.speech.expired(now) {
                 let _ = self.streaming_command(Command::Stop);
             }
             return;
@@ -332,6 +365,10 @@ impl Daemon {
                         finishing: false,
                         speech: wav::SpeechWait::new(Instant::now(), NO_SPEECH),
                         control,
+                        committed: String::new(),
+                        last_partial: String::new(),
+                        partial_at: None,
+                        direct_typing: None,
                     });
                     self.feedback.show(State::Listening);
                     let events = self.events.clone();
@@ -423,6 +460,230 @@ impl Daemon {
         };
         self.feedback.show(state);
     }
+
+    fn stream_heard(&mut self, mut take: StreamingTake, result: Result<Option<String>, String>) {
+        if take.committed.is_empty() {
+            self.heard(result.map_err(|detail| Failure {
+                state: State::Failed,
+                detail,
+            }));
+            return;
+        }
+        let state = finish_streaming_take(
+            &mut take.committed,
+            &mut take.direct_typing,
+            result,
+            |delta, space| self.deliverer.commit_chunk(delta, space),
+            |text| self.deliverer.copy_only(text),
+        );
+        match state {
+            Ok(state) => self.feedback.show(state),
+            Err(error) => error.report(&mut self.feedback),
+        }
+    }
+}
+
+fn finish_streaming_take(
+    committed: &mut String,
+    direct_typing: &mut Option<bool>,
+    result: Result<Option<String>, String>,
+    mut commit_chunk: impl FnMut(&str, bool) -> Outcome,
+    mut copy_only: impl FnMut(&str) -> Outcome,
+) -> Result<State, Failure> {
+    match result {
+        Ok(Some(text)) if !text.is_empty() => {
+            let mut typed_all = *direct_typing == Some(true);
+            if typed_all {
+                match streaming_delta(committed, &text, true) {
+                    StreamingDelta::Emit {
+                        delta,
+                        space_before,
+                        next,
+                    } => match commit_chunk(&delta, space_before) {
+                        Outcome::Typed => *committed = next,
+                        Outcome::Copied => {
+                            *direct_typing = Some(false);
+                            typed_all = false;
+                        }
+                        Outcome::Failed(detail) => {
+                            return Err(Failure {
+                                state: State::Failed,
+                                detail,
+                            });
+                        }
+                    },
+                    StreamingDelta::Wait => {}
+                    StreamingDelta::Diverged => {
+                        *direct_typing = Some(false);
+                        typed_all = false;
+                    }
+                }
+            }
+            if let Outcome::Failed(detail) = copy_only(&text) {
+                return Err(Failure {
+                    state: State::Failed,
+                    detail,
+                });
+            }
+            Ok(if typed_all {
+                State::Inserted
+            } else {
+                State::Copied
+            })
+        }
+        Ok(_) => {
+            let _ = copy_only(committed);
+            Ok(State::Inserted)
+        }
+        Err(detail) => Err(Failure {
+            state: State::Failed,
+            detail,
+        }),
+    }
+}
+
+fn needs_space_before(text: &str) -> bool {
+    text.chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace() && !".,;:!?)]}%…".contains(c))
+}
+
+fn normalize_word(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamingDelta {
+    /// Safe incremental chunk to type into the focused field.
+    Emit {
+        delta: String,
+        space_before: bool,
+        next: String,
+    },
+    /// No new completed words yet (or only case/punctuation revision with same words).
+    Wait,
+    /// Committed prefix no longer matches the partial even after normalization; stop typing.
+    Diverged,
+}
+
+/// Computes the next safe incremental chunk to commit for a live streaming partial.
+/// When `flush_tail` is false, holds back the trailing in-progress word so beam-search
+/// revisions do not corrupt already-committed text.
+fn streaming_delta(committed: &str, partial: &str, flush_tail: bool) -> StreamingDelta {
+    let partial = partial.trim();
+    if partial.is_empty() {
+        return StreamingDelta::Wait;
+    }
+    let target = if flush_tail {
+        partial
+    } else {
+        let Some((head, _)) = partial.rsplit_once(char::is_whitespace) else {
+            return StreamingDelta::Wait;
+        };
+        head.trim_end()
+    };
+    if target.is_empty() || target == committed {
+        return StreamingDelta::Wait;
+    }
+    if committed.is_empty() {
+        return StreamingDelta::Emit {
+            delta: target.to_owned(),
+            space_before: needs_space_before(target),
+            next: target.to_owned(),
+        };
+    }
+    if let Some(rest) = target.strip_prefix(committed) {
+        if rest.is_empty() {
+            return StreamingDelta::Wait;
+        }
+        return StreamingDelta::Emit {
+            delta: rest.to_owned(),
+            space_before: false,
+            next: target.to_owned(),
+        };
+    }
+    let committed_words: Vec<String> = committed
+        .split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let target_raw: Vec<&str> = target.split_whitespace().collect();
+    let target_words: Vec<String> = target_raw
+        .iter()
+        .map(|w| normalize_word(w))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if committed_words.is_empty()
+        || target_words.len() < committed_words.len()
+        || target_words[..committed_words.len()] != committed_words[..]
+    {
+        return StreamingDelta::Diverged;
+    }
+    if target_words.len() == committed_words.len() {
+        return StreamingDelta::Wait;
+    }
+    // Map back to the raw token index corresponding to the committed normalized words.
+    let mut matched = 0usize;
+    let mut split_idx = 0usize;
+    for (idx, raw) in target_raw.iter().enumerate() {
+        if !normalize_word(raw).is_empty() {
+            matched += 1;
+            if matched == committed_words.len() {
+                split_idx = idx + 1;
+                break;
+            }
+        }
+    }
+    let tail = target_raw[split_idx..].join(" ");
+    if tail.is_empty() {
+        return StreamingDelta::Wait;
+    }
+    let delta = if needs_space_before(&tail) {
+        format!(" {tail}")
+    } else {
+        tail
+    };
+    StreamingDelta::Emit {
+        delta,
+        space_before: false,
+        next: target.to_owned(),
+    }
+}
+
+fn commit_streaming_delta(take: &mut StreamingTake, deliverer: &Deliverer, flush_tail: bool) {
+    if take.direct_typing == Some(false) {
+        return;
+    }
+    match streaming_delta(&take.committed, &take.last_partial, flush_tail) {
+        StreamingDelta::Emit {
+            delta,
+            space_before,
+            next,
+        } => match deliverer.commit_chunk(&delta, space_before) {
+            Outcome::Typed => {
+                take.direct_typing = Some(true);
+                take.committed = next;
+                if take.committed == take.last_partial.trim() {
+                    take.partial_at = None;
+                }
+            }
+            Outcome::Copied => {
+                take.direct_typing = Some(false);
+                take.partial_at = None;
+            }
+            Outcome::Failed(error) => {
+                eprintln!("enzimos-dictation: streaming commit failed: {error}");
+                take.direct_typing = Some(false);
+                take.partial_at = None;
+            }
+        },
+        StreamingDelta::Wait => {}
+        StreamingDelta::Diverged => {
+            take.direct_typing = Some(false);
+            take.partial_at = None;
+        }
+    }
 }
 
 fn recognise(recording: Recording, config: &Config) -> Result<Option<String>, Failure> {
@@ -455,4 +716,154 @@ fn recognise(recording: Recording, config: &Config) -> Result<Option<String>, Fa
             },
             detail: error.detail,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Outcome, State, StreamingDelta, finish_streaming_take, streaming_delta};
+
+    #[test]
+    fn streaming_delta_commits_completed_words_and_flushes_tail() {
+        assert_eq!(streaming_delta("", "Hello", false), StreamingDelta::Wait);
+
+        assert_eq!(
+            streaming_delta("", "A quick round fo", false),
+            StreamingDelta::Emit {
+                delta: "A quick round".into(),
+                space_before: true,
+                next: "A quick round".into(),
+            }
+        );
+
+        assert_eq!(
+            streaming_delta(
+                "A quick round",
+                "A quick round fox jumps over the lady",
+                false
+            ),
+            StreamingDelta::Emit {
+                delta: " fox jumps over the".into(),
+                space_before: false,
+                next: "A quick round fox jumps over the".into(),
+            }
+        );
+
+        assert_eq!(
+            streaming_delta(
+                "A quick round fox jumps over the",
+                "A quick round fox jumps over the lady",
+                true
+            ),
+            StreamingDelta::Emit {
+                delta: " lady".into(),
+                space_before: false,
+                next: "A quick round fox jumps over the lady".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn streaming_delta_handles_case_and_punctuation_revision_without_duplicating() {
+        assert_eq!(
+            streaming_delta("a quick", "A quick brown fox", false),
+            StreamingDelta::Emit {
+                delta: " brown".into(),
+                space_before: false,
+                next: "A quick brown".into(),
+            }
+        );
+        assert_eq!(
+            streaming_delta("hello world", "Hello, world", true),
+            StreamingDelta::Wait
+        );
+        assert_eq!(
+            streaming_delta("A quick brown", "A quick brown", true),
+            StreamingDelta::Wait
+        );
+    }
+
+    #[test]
+    fn streaming_delta_stops_instead_of_duplicating_on_split_or_inserted_words() {
+        assert_eq!(
+            streaming_delta("I cannot", "I can not believe", false),
+            StreamingDelta::Diverged
+        );
+        assert_eq!(
+            streaming_delta("A quick fox", "A quick round fox jumps", false),
+            StreamingDelta::Diverged
+        );
+    }
+
+    #[test]
+    fn streaming_delta_flushes_single_word_on_pause_or_final() {
+        assert_eq!(
+            streaming_delta("", "Hello", true),
+            StreamingDelta::Emit {
+                delta: "Hello".into(),
+                space_before: true,
+                next: "Hello".into(),
+            }
+        );
+        assert_eq!(
+            streaming_delta("Hel", "Hello", true),
+            StreamingDelta::Emit {
+                delta: "lo".into(),
+                space_before: false,
+                next: "Hello".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn focus_loss_mid_take_copies_without_retyping_committed_words() {
+        let mut committed = "A quick".to_owned();
+        let mut direct_typing = Some(false);
+        let mut typed = Vec::new();
+        let mut copied = Vec::new();
+
+        let state = finish_streaming_take(
+            &mut committed,
+            &mut direct_typing,
+            Ok(Some("A quick brown fox".to_owned())),
+            |delta, space| {
+                typed.push((delta.to_owned(), space));
+                Outcome::Typed
+            },
+            |text| {
+                copied.push(text.to_owned());
+                Outcome::Copied
+            },
+        );
+
+        assert!(matches!(state, Ok(State::Copied)));
+        assert!(typed.is_empty());
+        assert_eq!(copied, vec!["A quick brown fox"]);
+    }
+
+    #[test]
+    fn final_divergence_does_not_retype_and_copies_full_transcript() {
+        let mut committed = "I cannot".to_owned();
+        let mut direct_typing = Some(true);
+        let mut typed = Vec::new();
+        let mut copied = Vec::new();
+
+        let state = finish_streaming_take(
+            &mut committed,
+            &mut direct_typing,
+            Ok(Some("I can not believe".to_owned())),
+            |delta, space| {
+                typed.push((delta.to_owned(), space));
+                Outcome::Typed
+            },
+            |text| {
+                copied.push(text.to_owned());
+                Outcome::Copied
+            },
+        );
+
+        assert!(matches!(state, Ok(State::Copied)));
+        assert_eq!(direct_typing, Some(false));
+        assert!(typed.is_empty());
+        assert_eq!(copied, vec!["I can not believe"]);
+    }
 }

@@ -40,8 +40,15 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
-/// Text to place, and where to say what happened.
-type Job = (String, Sender<Outcome>);
+/// Text delivery request for the Wayland delivery thread.
+enum Action {
+    Place(String),
+    Commit { text: String, space_before: bool },
+    CopyOnly(String),
+}
+
+/// Action to run, and where to say what happened.
+type Job = (Action, Sender<Outcome>);
 
 /// The delivery thread's handle.
 pub(crate) struct Deliverer {
@@ -68,8 +75,25 @@ impl Deliverer {
 
     /// Types or copies `text`, waiting for the outcome.
     pub(crate) fn deliver(&self, text: &str) -> Outcome {
+        self.send(Action::Place(text.to_owned()))
+    }
+
+    /// Commits a streaming chunk into the focused field without touching the clipboard.
+    pub(crate) fn commit_chunk(&self, text: &str, space_before: bool) -> Outcome {
+        self.send(Action::Commit {
+            text: text.to_owned(),
+            space_before,
+        })
+    }
+
+    /// Copies the completed transcript to the clipboard without committing text again.
+    pub(crate) fn copy_only(&self, text: &str) -> Outcome {
+        self.send(Action::CopyOnly(text.to_owned()))
+    }
+
+    fn send(&self, action: Action) -> Outcome {
         let (tx, rx) = std::sync::mpsc::channel();
-        if self.jobs.send((text.to_owned(), tx)).is_err() {
+        if self.jobs.send((action, tx)).is_err() {
             return Outcome::Failed("the compositor connection closed".to_owned());
         }
         // A full socket already has a wakeup queued.
@@ -126,8 +150,14 @@ fn run(
         }
         loop {
             match jobs.try_recv() {
-                Ok((text, reply)) => {
-                    let outcome = place(&mut queue, &mut state, &text);
+                Ok((action, reply)) => {
+                    let outcome = match action {
+                        Action::Place(text) => place(&mut queue, &mut state, &text),
+                        Action::Commit { text, space_before } => {
+                            commit_text(&mut queue, &mut state, &text, space_before)
+                        }
+                        Action::CopyOnly(text) => copy(&mut state, &queue.handle(), &text),
+                    };
                     let outcome = match connection.flush() {
                         Ok(()) => outcome,
                         Err(_) => Outcome::Failed("the compositor connection closed".to_owned()),
@@ -186,15 +216,24 @@ fn place(queue: &mut EventQueue<State>, state: &mut State, text: &str) -> Outcom
     if let Outcome::Failed(error) = copy(state, &queue.handle(), text) {
         return Outcome::Failed(error);
     }
+    let space_before = text
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace() && !".,;:!?)]}%…".contains(c));
+    commit_text(queue, state, text, space_before)
+}
+
+fn commit_text(
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    text: &str,
+    space_before: bool,
+) -> Outcome {
     if let Some(commit) = &state.text_commit
         && !text.is_empty()
         && text.len() <= 4000
         && !text.contains('\0')
     {
-        let space_before = text
-            .chars()
-            .next()
-            .is_some_and(|c| !c.is_whitespace() && !".,;:!?)]}%…".contains(c));
         commit.commit(text.to_owned(), u32::from(space_before));
         if queue.roundtrip(state).is_err() {
             return Outcome::Failed("the compositor connection closed".to_owned());

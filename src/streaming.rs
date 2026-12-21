@@ -19,6 +19,7 @@ pub(crate) struct Control(UnixStream);
 
 pub(crate) enum Progress {
     Peak(u16),
+    Partial(String),
     Finalizing,
 }
 
@@ -74,7 +75,12 @@ pub(crate) fn read(
             .ok_or_else(|| "Invalid streaming speech response".to_owned())?;
         let words = words.trim();
         match kind {
-            "ready" | "partial" => {}
+            "ready" => {}
+            "partial" => {
+                if !words.is_empty() {
+                    progress(Progress::Partial(words.to_owned()));
+                }
+            }
             "level" => {
                 let peak = words
                     .parse()
@@ -97,7 +103,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forwards_capture_progress_and_returns_only_the_final_transcript() {
+    fn forwards_capture_progress_and_partials_and_returns_final_transcript() {
         let (reader, mut worker) = UnixStream::pair().unwrap();
         worker
             .write_all(
@@ -108,7 +114,11 @@ mod tests {
         let text = read(reader, |event| progress.push(event)).unwrap();
         assert!(matches!(
             progress.as_slice(),
-            [Progress::Peak(2500), Progress::Finalizing]
+            [
+                Progress::Peak(2500),
+                Progress::Partial(partial),
+                Progress::Finalizing
+            ] if partial == "Rough draft"
         ));
         assert_eq!(text.as_deref(), Some("Final words"));
     }
