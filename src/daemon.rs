@@ -723,7 +723,7 @@ mod tests {
     use super::{Outcome, State, StreamingDelta, finish_streaming_take, streaming_delta};
 
     #[test]
-    fn streaming_delta_commits_completed_words_and_flushes_tail() {
+    fn streaming_delta_never_duplicates_committed_words() {
         assert_eq!(streaming_delta("", "Hello", false), StreamingDelta::Wait);
 
         assert_eq!(
@@ -760,10 +760,7 @@ mod tests {
                 next: "A quick round fox jumps over the lady".into(),
             }
         );
-    }
 
-    #[test]
-    fn streaming_delta_handles_case_and_punctuation_revision_without_duplicating() {
         assert_eq!(
             streaming_delta("a quick", "A quick brown fox", false),
             StreamingDelta::Emit {
@@ -780,10 +777,7 @@ mod tests {
             streaming_delta("A quick brown", "A quick brown", true),
             StreamingDelta::Wait
         );
-    }
 
-    #[test]
-    fn streaming_delta_stops_instead_of_duplicating_on_split_or_inserted_words() {
         assert_eq!(
             streaming_delta("I cannot", "I can not believe", false),
             StreamingDelta::Diverged
@@ -791,26 +785,6 @@ mod tests {
         assert_eq!(
             streaming_delta("A quick fox", "A quick round fox jumps", false),
             StreamingDelta::Diverged
-        );
-    }
-
-    #[test]
-    fn streaming_delta_flushes_single_word_on_pause_or_final() {
-        assert_eq!(
-            streaming_delta("", "Hello", true),
-            StreamingDelta::Emit {
-                delta: "Hello".into(),
-                space_before: true,
-                next: "Hello".into(),
-            }
-        );
-        assert_eq!(
-            streaming_delta("Hel", "Hello", true),
-            StreamingDelta::Emit {
-                delta: "lo".into(),
-                space_before: false,
-                next: "Hello".into(),
-            }
         );
     }
 

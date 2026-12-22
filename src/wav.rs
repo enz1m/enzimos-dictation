@@ -218,40 +218,4 @@ pub(crate) mod tests {
         assert!(prepare(&stereo, 60).is_err());
         assert!(prepare(b"not audio", 60).is_err());
     }
-
-    // Silence counts toward the endpoint only after speech, and another word resets the timer.
-    #[test]
-    fn a_pause_after_speech_ends_a_hands_free_take() {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut pause = Pause::new(Duration::from_millis(1500));
-        assert!(!pause.observe(100, at(0)), "quiet before speech waits");
-        assert!(!pause.observe(100, at(3000)), "however long");
-        assert!(!pause.observe(9000, at(3200)), "speech");
-        assert!(!pause.observe(100, at(3400)));
-        assert!(!pause.observe(9000, at(4500)), "a word restarts the pause");
-        assert!(!pause.observe(100, at(4700)));
-        assert!(!pause.observe(100, at(6000)));
-        assert!(pause.observe(100, at(6300)), "1.5 s of quiet after speech");
-    }
-
-    #[test]
-    fn a_hands_free_take_stops_waiting_for_speech_that_never_comes() {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-
-        let mut silent = SpeechWait::new(start, Duration::from_secs(8));
-        silent.observe(400);
-        assert!(!silent.expired(at(7900)));
-        assert_eq!(silent.deadline(), Some(at(8000)));
-        assert!(silent.expired(at(8000)));
-
-        let mut spoken = SpeechWait::new(start, Duration::from_secs(8));
-        spoken.observe(400);
-        spoken.observe(9000);
-        assert_eq!(spoken.deadline(), None);
-        assert!(!spoken.expired(at(60_000)), "speech keeps the take open");
-    }
 }

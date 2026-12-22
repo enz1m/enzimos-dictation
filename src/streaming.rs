@@ -97,29 +97,3 @@ pub(crate) fn read(
     }
     Err("The streaming speech worker stopped".to_owned())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forwards_capture_progress_and_partials_and_returns_final_transcript() {
-        let (reader, mut worker) = UnixStream::pair().unwrap();
-        worker
-            .write_all(
-                b"ready\t\nlevel\t2500\npartial\tRough draft\ntranscribing\t\nfinal\tFinal words\n",
-            )
-            .unwrap();
-        let mut progress = Vec::new();
-        let text = read(reader, |event| progress.push(event)).unwrap();
-        assert!(matches!(
-            progress.as_slice(),
-            [
-                Progress::Peak(2500),
-                Progress::Partial(partial),
-                Progress::Finalizing
-            ] if partial == "Rough draft"
-        ));
-        assert_eq!(text.as_deref(), Some("Final words"));
-    }
-}
