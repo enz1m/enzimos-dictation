@@ -1,6 +1,6 @@
 //! The daemon: one take at a time, from the key press to the words placed.
 
-use crate::config::Config;
+use crate::config::{Config, Switches};
 use crate::consent;
 use crate::control::{self, Command, Request};
 use crate::deliver::{Deliverer, Outcome};
@@ -334,9 +334,9 @@ impl Daemon {
     fn listen(&mut self, hands_free: bool) -> String {
         if self
             .config
-            .disabled
+            .switches
             .as_ref()
-            .is_some_and(|marker| marker.exists())
+            .is_some_and(|switches| !switches.dictation())
         {
             self.feedback.show(State::Disabled);
             return "disabled".into();
@@ -346,14 +346,16 @@ impl Daemon {
             self.feedback.show(State::Permission);
             return "asking".into();
         }
-        if self.config.model.is_none()
-            && self
-                .config
-                .use_inference
-                .as_ref()
-                .is_none_or(|marker| !marker.exists())
-            && let Some(runtime) = self.config.runtime.parent()
-        {
+        let local_ai = self.config.switches.as_ref().is_none_or(Switches::local_ai);
+        // The other speech models need on-device AI.
+        let streaming = !local_ai
+            || (self.config.model.is_none()
+                && self
+                    .config
+                    .use_inference
+                    .as_ref()
+                    .is_none_or(|marker| !marker.exists()));
+        if streaming && let Some(runtime) = self.config.runtime.parent() {
             match streaming::Control::connect(runtime, hands_free, self.config.max_seconds as u8) {
                 Ok(Some((control, reader))) => {
                     self.stream_id = self.stream_id.wrapping_add(1);
@@ -382,7 +384,8 @@ impl Daemon {
                 }
                 Ok(None)
                     if streaming::models_missing()
-                        && transcribe::model(None, &self.config.inference).is_err() =>
+                        && (!local_ai
+                            || transcribe::model(None, &self.config.inference).is_err()) =>
                 {
                     self.feedback.show(State::DownloadSpeech);
                     return "download-speech".into();

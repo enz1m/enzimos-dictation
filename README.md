@@ -60,6 +60,13 @@ States are `idle`, `permission`, `listening`, `transcribing`, `inserted`,
 subscribers. The Shell replies to a pending permission request over a
 separate connection with `allow` or `deny`.
 
+## On and off
+
+Dictation runs with on-device AI. With `dictation-enabled` in
+`$XDG_CONFIG_HOME/enzimos`, it also runs while `local-ai-disabled` turns
+on-device AI off, and then uses only the streaming speech service.
+`dictation-disabled` turns it off in either case.
+
 ## Build and test
 
 Requires Linux, Rust 1.95 or newer, PipeWire's `pw-record`, a compatible Shell,
