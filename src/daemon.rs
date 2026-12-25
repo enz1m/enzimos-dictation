@@ -346,6 +346,7 @@ impl Daemon {
             self.feedback.show(State::Permission);
             return "asking".into();
         }
+        self.deliverer.aim();
         let local_ai = self.config.switches.as_ref().is_none_or(Switches::local_ai);
         // The other speech models need on-device AI.
         let streaming = !local_ai

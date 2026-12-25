@@ -1,8 +1,10 @@
 //! Offers text on the Wayland clipboard and commits it at keyboard focus.
 
+use std::cell::RefCell;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -54,6 +56,9 @@ type Job = (Action, Sender<Outcome>);
 pub(crate) struct Deliverer {
     jobs: Sender<Job>,
     wake: UnixStream,
+    compositor: Option<PathBuf>,
+    /// The window that had focus when the take began.
+    target: RefCell<Option<String>>,
 }
 
 impl Deliverer {
@@ -70,16 +75,43 @@ impl Deliverer {
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "the compositor did not answer".to_owned())??;
-        Ok(Self { jobs, wake })
+        Ok(Self {
+            jobs,
+            wake,
+            compositor: control_socket(),
+            target: RefCell::default(),
+        })
+    }
+
+    /// Remembers the focused window as the one this take is for.
+    pub(crate) fn aim(&self) {
+        *self.target.borrow_mut() = self.compositor.as_deref().and_then(focused_window);
+    }
+
+    /// Whether focus is known to have moved to another window since [`Self::aim`].
+    fn moved(&self) -> bool {
+        let target = self.target.borrow();
+        target.is_some()
+            && self
+                .compositor
+                .as_deref()
+                .and_then(focused_window)
+                .is_some_and(|now| Some(now) != *target)
     }
 
     /// Types or copies `text`, waiting for the outcome.
     pub(crate) fn deliver(&self, text: &str) -> Outcome {
+        if self.moved() {
+            return self.copy_only(text);
+        }
         self.send(Action::Place(text.to_owned()))
     }
 
     /// Commits a streaming chunk into the focused field without touching the clipboard.
     pub(crate) fn commit_chunk(&self, text: &str, space_before: bool) -> Outcome {
+        if self.moved() {
+            return Outcome::Copied;
+        }
         self.send(Action::Commit {
             text: text.to_owned(),
             space_before,
@@ -105,6 +137,33 @@ impl Deliverer {
         rx.recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| Outcome::Failed("the compositor did not answer".to_owned()))
     }
+}
+
+/// The compositor's request socket.
+fn control_socket() -> Option<PathBuf> {
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let instance = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    Some(runtime.join("hypr").join(instance).join(".socket.sock"))
+}
+
+/// The focused window's address, empty when no window has focus.
+fn focused_window(socket: &Path) -> Option<String> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    let limit = Some(Duration::from_millis(500));
+    stream.set_read_timeout(limit).ok()?;
+    stream.set_write_timeout(limit).ok()?;
+    stream.write_all(b"j/activewindow").ok()?;
+    let mut reply = Vec::new();
+    stream.take(1 << 20).read_to_end(&mut reply).ok()?;
+    let window: serde_json::Value = serde_json::from_slice(&reply).ok()?;
+    let window = window.as_object()?;
+    Some(
+        window
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    )
 }
 
 #[derive(Default)]
@@ -406,3 +465,31 @@ ignore_events!(
     ZwlrDataControlManagerV1,
     ZwlrDataControlOfferV1
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_are_not_typed_after_focus_moves_to_another_window() {
+        let socket = std::env::temp_dir().join(format!("focus-{}.sock", std::process::id()));
+        let compositor = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+        std::thread::spawn(move || {
+            for reply in [r#"{"address":"0xa"}"#, r#"{"address":"0xa"}"#, "{}"] {
+                let (mut stream, _) = compositor.accept().expect("request");
+                let _ = stream.read(&mut [0; 64]);
+                stream.write_all(reply.as_bytes()).expect("reply");
+            }
+        });
+        let deliverer = Deliverer {
+            jobs: std::sync::mpsc::channel().0,
+            wake: UnixStream::pair().expect("pair").0,
+            compositor: Some(socket.clone()),
+            target: RefCell::default(),
+        };
+        deliverer.aim();
+        assert!(!deliverer.moved());
+        assert_eq!(deliverer.commit_chunk("words", false), Outcome::Copied);
+        let _ = std::fs::remove_file(socket);
+    }
+}

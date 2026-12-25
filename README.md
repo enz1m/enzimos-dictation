@@ -44,7 +44,8 @@ How it works:
   executable for this request. Fcitx5 and other input methods keep their seat.
   The compositor adds a space when needed. If the focused field uses an
   unsupported input protocol or an IME has an active composition, the user can
-  paste the transcript from the clipboard.
+  paste the transcript from the clipboard. The same happens when another window
+  took the focus after dictation started.
 - Feedback: a dedicated Shell indicator presents listening, the live microphone
   level, transcription and completion.
   `deploy/enzimos-dictation.desktop` provides the Dictation launcher and icon.
