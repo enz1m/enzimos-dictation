@@ -48,7 +48,7 @@ How it works:
   took the focus after dictation started.
 - Feedback: a dedicated Shell indicator presents listening, the live microphone
   level, transcription and completion.
-  `deploy/enzimos-dictation.desktop` provides the Dictation launcher and icon.
+  It has no launcher entry: search, Control Center and Super+H start it.
 
 ## Shell feedback
 
@@ -87,7 +87,7 @@ cargo fmt --check
 Tests use generated audio and fixture sockets. They do not open a microphone,
 record your desktop or contact cloud services. Installed key handling, microphone
 consent and text delivery require a disposable compatible Wayland session.
-`deploy/` contains the user service and desktop entry.
+`deploy/` contains the user service.
 
 ## License
 

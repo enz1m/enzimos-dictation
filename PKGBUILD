@@ -25,7 +25,5 @@ package() {
     install -Dm755 "${CARGO_TARGET_DIR:-$srcdir/cargo-target}/release/enzimos-dictation" \
         "$pkgdir/usr/bin/enzimos-dictation"
     install -Dm644 "$startdir/deploy/enzimos-dictation.service" "$pkgdir/usr/lib/systemd/user/enzimos-dictation.service"
-    install -Dm644 "$startdir/deploy/enzimos-dictation.desktop" "$pkgdir/usr/share/applications/enzimos-dictation.desktop"
-    install -Dm644 "$startdir/deploy/enzimos-dictation.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/enzimos-dictation.svg"
     install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
