@@ -89,6 +89,10 @@ record your desktop or contact cloud services. Installed key handling, microphon
 consent and text delivery require a disposable compatible Wayland session.
 `deploy/` contains the user service.
 
+## Community
+
+Questions, ideas or something to show? Join the [enzimOS forum](https://forum.enzim.dev).
+
 ## License
 
 MIT; see [LICENSE](LICENSE).
