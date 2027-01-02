@@ -17,6 +17,8 @@ pub(crate) enum Command {
     Stop,
     Toggle,
     Cancel,
+    /// Finish the take that was just cancelled.
+    Undo,
     Status,
     Allow,
     Deny,
@@ -31,6 +33,7 @@ impl Command {
             "stop" => Self::Stop,
             "toggle" => Self::Toggle,
             "cancel" => Self::Cancel,
+            "undo" => Self::Undo,
             "status" => Self::Status,
             "allow" => Self::Allow,
             "deny" => Self::Deny,
@@ -42,7 +45,8 @@ impl Command {
 /// A command and where its reply goes.
 pub(crate) enum Request {
     Command(Command, Sender<String>),
-    Subscribe(UnixStream),
+    /// An observer, and whether it offers to undo a cancelled take.
+    Subscribe(UnixStream, bool),
 }
 
 /// Sends `command` to the daemon and returns its reply, starting the daemon
@@ -107,8 +111,13 @@ fn serve(stream: UnixStream, requests: &Sender<Request>) -> std::io::Result<()> 
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
     BufReader::new(&stream).take_line(&mut line)?;
-    if line.trim() == "subscribe" {
-        let _ = requests.send(Request::Subscribe(stream));
+    let observer = match line.trim() {
+        "subscribe" => Some(false),
+        "subscribe undo" => Some(true),
+        _ => None,
+    };
+    if let Some(undo) = observer {
+        let _ = requests.send(Request::Subscribe(stream, undo));
         return Ok(());
     }
     let reply = match Command::parse(&line) {

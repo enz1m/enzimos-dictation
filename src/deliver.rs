@@ -42,6 +42,9 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
+/// Why a cancelled take could not be finished after all.
+pub(crate) const GONE: &str = "the text field this was for is gone";
+
 /// Text delivery request for the Wayland delivery thread.
 enum Action {
     Place(String),
@@ -83,6 +86,16 @@ impl Deliverer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn aimed_at(window: &str, compositor: PathBuf) -> Self {
+        Self {
+            jobs: std::sync::mpsc::channel().0,
+            wake: UnixStream::pair().unwrap().0,
+            compositor: Some(compositor),
+            target: RefCell::new(Some(window.to_owned())),
+        }
+    }
+
     /// Remembers the focused window as the one this take is for.
     pub(crate) fn aim(&self) {
         *self.target.borrow_mut() = self.compositor.as_deref().and_then(focused_window);
@@ -97,6 +110,41 @@ impl Deliverer {
                 .as_deref()
                 .and_then(focused_window)
                 .is_some_and(|now| Some(now) != *target)
+    }
+
+    /// Whether the window this take is for is known.
+    pub(crate) fn aimed(&self) -> bool {
+        self.target
+            .borrow()
+            .as_deref()
+            .is_some_and(|address| !address.is_empty())
+    }
+
+    /// Whether the session is locked, or cannot be asked.
+    pub(crate) fn locked(&self) -> bool {
+        self.compositor
+            .as_deref()
+            .and_then(|socket| ask(socket, "j/locked"))
+            .and_then(|reply| reply.get("locked")?.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// Whether the window this take is for has the keyboard of an unlocked session.
+    pub(crate) fn present(&self) -> bool {
+        self.aimed()
+            && self.compositor.as_deref().and_then(focused_window) == *self.target.borrow()
+            && !self.locked()
+    }
+
+    /// Types `text` where the take began. Elsewhere it is not even copied.
+    pub(crate) fn insert(&self, text: &str) -> Outcome {
+        if self.present()
+            && self.commit_chunk(text, crate::daemon::needs_space_before(text)) == Outcome::Typed
+        {
+            let _ = self.copy_only(text);
+            return Outcome::Typed;
+        }
+        Outcome::Failed(GONE.to_owned())
     }
 
     /// Types or copies `text`, waiting for the outcome.
@@ -146,16 +194,21 @@ fn control_socket() -> Option<PathBuf> {
     Some(runtime.join("hypr").join(instance).join(".socket.sock"))
 }
 
-/// The focused window's address, empty when no window has focus.
-fn focused_window(socket: &Path) -> Option<String> {
+/// The compositor's answer to a JSON request.
+fn ask(socket: &Path, request: &str) -> Option<serde_json::Value> {
     let mut stream = UnixStream::connect(socket).ok()?;
     let limit = Some(Duration::from_millis(500));
     stream.set_read_timeout(limit).ok()?;
     stream.set_write_timeout(limit).ok()?;
-    stream.write_all(b"j/activewindow").ok()?;
+    stream.write_all(request.as_bytes()).ok()?;
     let mut reply = Vec::new();
     stream.take(1 << 20).read_to_end(&mut reply).ok()?;
-    let window: serde_json::Value = serde_json::from_slice(&reply).ok()?;
+    serde_json::from_slice(&reply).ok()
+}
+
+/// The focused window's address, empty when no window has focus.
+fn focused_window(socket: &Path) -> Option<String> {
+    let window = ask(socket, "j/activewindow")?;
     let window = window.as_object()?;
     Some(
         window
@@ -275,11 +328,7 @@ fn place(queue: &mut EventQueue<State>, state: &mut State, text: &str) -> Outcom
     if let Outcome::Failed(error) = copy(state, &queue.handle(), text) {
         return Outcome::Failed(error);
     }
-    let space_before = text
-        .chars()
-        .next()
-        .is_some_and(|c| !c.is_whitespace() && !".,;:!?)]}%…".contains(c));
-    commit_text(queue, state, text, space_before)
+    commit_text(queue, state, text, crate::daemon::needs_space_before(text))
 }
 
 fn commit_text(

@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) struct Recording {
@@ -14,7 +15,10 @@ pub(crate) struct Recording {
 impl Recording {
     /// Starts recording into a new file in `directory`.
     pub(crate) fn start(directory: &Path) -> Result<Self, String> {
-        let path = directory.join(format!("take-{}.wav", std::process::id()));
+        // A cancelled take can still be closing its file when the next one starts.
+        static TAKES: AtomicU32 = AtomicU32::new(0);
+        let take = TAKES.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("take-{}-{take}.wav", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let child = Command::new("pw-record")
             .args([

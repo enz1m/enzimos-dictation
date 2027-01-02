@@ -2,7 +2,7 @@
 //! it go), and the words go to the clipboard and the focused text field.
 //!
 //! `enzimos-dictation daemon` runs per session; `start`, `stop`, `toggle`,
-//! `cancel` and `status` drive it over its private control socket (the
+//! `cancel`, `undo` and `status` drive it over its private control socket (the
 //! desktop binds them to the dictation key). Speech is recognised by the
 //! local AI service through the enzimOS AI gateway; audio never leaves the
 //! machine unless the user configured a provider that takes it.
@@ -21,7 +21,7 @@ mod wav;
 use std::io::Write as _;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: enzimos-dictation daemon | start | stop | toggle | press | release | cancel | status | allow | deny";
+const USAGE: &str = "usage: enzimos-dictation daemon | start | stop | toggle | press | release | cancel | undo | status | allow | deny";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

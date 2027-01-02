@@ -3,12 +3,14 @@
 use crate::config::{Config, Switches};
 use crate::consent;
 use crate::control::{self, Command, Request};
-use crate::deliver::{Deliverer, Outcome};
+use crate::deliver::{Deliverer, GONE, Outcome};
 use crate::feedback::{Feedback, State};
 use crate::record::Recording;
 use crate::{streaming, transcribe, wav};
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const HOLD: Duration = Duration::from_millis(400);
@@ -19,13 +21,41 @@ const MIC_TIMEOUT: Duration = Duration::from_secs(2);
 const NO_SPEECH: Duration = Duration::from_secs(8);
 const PARTIAL_FLUSH: Duration = Duration::from_millis(450);
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a cancelled take can be undone.
+const UNDO: Duration = Duration::from_secs(4);
+const LOCK_INTERVAL: Duration = Duration::from_millis(100);
 
 enum Phase {
     Idle,
     Asking(Instant),
     Listening(Recording, bool),
     Streaming(StreamingTake),
-    Recognising { discard: bool },
+    Recognising(Spoken),
+}
+
+/// A finished recording on its way to its words. Dropping it drops audio still waiting its turn.
+struct Spoken {
+    id: u64,
+    _audio: Arc<Mutex<Option<Audio>>>,
+}
+
+type Audio = Result<Vec<u8>, String>;
+
+/// A cancelled take that undo can still finish. It is only ever kept in memory, and dropping it
+/// forgets the words.
+struct Held {
+    until: Instant,
+    next_lock_check: Instant,
+    words: Words,
+}
+
+enum Words {
+    /// A recording waiting in its thread: a message has it recognised, a hang-up drops it.
+    Recorded(Spoken, Sender<()>),
+    /// A recording that was being recognised already, and its words once they arrive.
+    Recognised(Spoken, Option<Result<Option<String>, Failure>>),
+    /// A live take, and its last words once they arrive.
+    Streaming(StreamingTake, Option<Result<Option<String>, String>>),
 }
 
 struct StreamingTake {
@@ -55,7 +85,7 @@ impl Failure {
 
 enum Event {
     Request(Request),
-    Heard(Result<Option<String>, Failure>),
+    Heard(u64, Result<Option<String>, Failure>),
     StreamProgress(u64, streaming::Progress),
     StreamHeard(u64, Result<Option<String>, String>),
 }
@@ -83,17 +113,7 @@ pub(crate) fn run(config: &Config) -> Result<(), String> {
             }
         });
     }
-    let mut daemon = Daemon {
-        config: config.clone(),
-        phase: Phase::Idle,
-        pause: wav::Pause::new(PAUSE),
-        next_pause: Instant::now(),
-        speech: wav::SpeechWait::new(Instant::now(), NO_SPEECH),
-        feedback: Feedback::default(),
-        deliverer,
-        events,
-        stream_id: 0,
-    };
+    let mut daemon = Daemon::new(config.clone(), deliverer, events);
     daemon.serve(&rx);
     drop(lock);
     Ok(())
@@ -108,12 +128,35 @@ struct Daemon {
     feedback: Feedback,
     deliverer: Deliverer,
     events: Sender<Event>,
-    stream_id: u64,
+    take_id: u64,
+    held: Option<Held>,
+    /// The current take was cancelled before, so its words only go where it began.
+    undone: bool,
+    /// Held during a request, so a new take waits for a cancelled one's.
+    recogniser: Arc<Mutex<()>>,
 }
 
 impl Daemon {
+    fn new(config: Config, deliverer: Deliverer, events: Sender<Event>) -> Self {
+        Self {
+            config,
+            phase: Phase::Idle,
+            pause: wav::Pause::new(PAUSE),
+            next_pause: Instant::now(),
+            speech: wav::SpeechWait::new(Instant::now(), NO_SPEECH),
+            feedback: Feedback::default(),
+            deliverer,
+            events,
+            take_id: 0,
+            held: None,
+            undone: false,
+            recogniser: Arc::default(),
+        }
+    }
+
     fn serve(&mut self, rx: &Receiver<Event>) {
         loop {
+            self.check_held();
             let wait = match &self.phase {
                 Phase::Listening(recording, _) => (recording.started
                     + Duration::from_secs(u64::from(self.config.max_seconds)))
@@ -138,13 +181,30 @@ impl Daemon {
                 }
                 _ => Duration::from_secs(3600),
             };
+            let wait = self.held.as_ref().map_or(wait, |held| {
+                held.until
+                    .min(held.next_lock_check)
+                    .saturating_duration_since(Instant::now())
+            });
             match rx.recv_timeout(wait) {
                 Ok(Event::Request(Request::Command(command, reply))) => {
                     let answer = self.command(command);
                     let _ = reply.send(answer);
                 }
-                Ok(Event::Request(Request::Subscribe(stream))) => self.feedback.subscribe(stream),
-                Ok(Event::Heard(result)) => self.heard(result),
+                Ok(Event::Request(Request::Subscribe(stream, undo))) => {
+                    self.feedback.subscribe(stream, undo);
+                }
+                Ok(Event::Heard(id, result)) => match (&self.phase, &mut self.held) {
+                    (Phase::Recognising(take), _) if take.id == id => self.heard(result),
+                    (
+                        _,
+                        Some(Held {
+                            words: Words::Recognised(take, words),
+                            ..
+                        }),
+                    ) if take.id == id => *words = Some(result),
+                    _ => {}
+                },
                 Ok(Event::StreamProgress(id, progress)) => {
                     if let Phase::Streaming(take) = &mut self.phase
                         && take.id == id
@@ -175,6 +235,13 @@ impl Daemon {
                             std::mem::replace(&mut self.phase, Phase::Idle)
                     {
                         self.stream_heard(take, result);
+                    } else if let Some(Held {
+                        words: Words::Streaming(take, words),
+                        ..
+                    }) = &mut self.held
+                        && take.id == id
+                    {
+                        *words = Some(result);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => self.tick(),
@@ -259,13 +326,9 @@ impl Daemon {
                 "idle".into()
             }
             (_, Phase::Asking(_)) => "asking".into(),
-            (Command::Cancel, Phase::Recognising { .. }) => {
-                self.phase = Phase::Recognising { discard: true };
-                self.feedback.show(State::Idle);
-                "cancelling".into()
-            }
-            (_, Phase::Recognising { discard: true }) => "cancelling".into(),
-            (_, Phase::Recognising { discard: false }) => "recognising".into(),
+            (Command::Cancel, Phase::Recognising(_) | Phase::Listening(..)) => self.cancel(),
+            (_, Phase::Recognising(_)) => "recognising".into(),
+            (Command::Undo, Phase::Idle) => self.undo(),
             (Command::Press, Phase::Idle) => self.listen(false),
             (Command::Start | Command::Toggle, Phase::Idle) => self.listen(true),
             (Command::Release, Phase::Listening(recording, false)) => {
@@ -279,15 +342,7 @@ impl Daemon {
                 }
             }
             (Command::Stop | Command::Toggle | Command::Press, Phase::Listening(..)) => self.stop(),
-            (Command::Cancel, Phase::Listening(..)) => {
-                self.discard_recording();
-                self.feedback.show(State::Idle);
-                "idle".into()
-            }
-            (
-                Command::Start | Command::Release | Command::Allow | Command::Deny,
-                Phase::Listening(..),
-            ) => "listening".into(),
+            (_, Phase::Listening(..)) => "listening".into(),
             (_, Phase::Idle) => "idle".into(),
         }
     }
@@ -297,9 +352,7 @@ impl Daemon {
             return "idle".into();
         };
         if matches!(command, Command::Cancel) {
-            self.phase = Phase::Idle;
-            self.feedback.show(State::Idle);
-            return "idle".into();
+            return self.cancel();
         }
         if take.finishing {
             return "recognising".into();
@@ -325,6 +378,78 @@ impl Daemon {
         }
     }
 
+    /// Ends the take without its words, which stay in memory for [`UNDO`] when someone offers to
+    /// undo it and the window they were for is known.
+    fn cancel(&mut self) -> String {
+        let keep = self.feedback.offers_undo() && self.deliverer.aimed();
+        let words = match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Listening(recording, _) if keep => {
+                let (undo, undone) = std::sync::mpsc::channel();
+                Words::Recorded(self.recognise(recording, Some(undone)), undo)
+            }
+            Phase::Recognising(take) if keep => Words::Recognised(take, None),
+            Phase::Streaming(mut take) if keep => {
+                if !take.finishing {
+                    take.finishing = true;
+                    // A pause can finish the worker before this request arrives.
+                    let _ = take.control.finish();
+                }
+                Words::Streaming(take, None)
+            }
+            phase => {
+                if let Phase::Listening(recording, _) = phase {
+                    recording.cancel();
+                }
+                self.feedback.show(State::Idle);
+                return "idle".into();
+            }
+        };
+        let now = Instant::now();
+        self.held = Some(Held {
+            until: now + UNDO,
+            next_lock_check: now,
+            words,
+        });
+        self.feedback.show(State::Cancelled);
+        "cancelled".into()
+    }
+
+    /// Forgets a cancelled take once its time is over or the session is locked.
+    fn check_held(&mut self) {
+        let now = Instant::now();
+        let Some(held) = &mut self.held else { return };
+        let mut over = now >= held.until;
+        if !over && now >= held.next_lock_check {
+            held.next_lock_check = now + LOCK_INTERVAL;
+            over = self.deliverer.locked();
+        }
+        if over {
+            self.held = None;
+            self.feedback.show(State::Idle);
+        }
+    }
+
+    /// Carries on with the cancelled take as if it had been finished.
+    fn undo(&mut self) -> String {
+        self.check_held();
+        let Some(held) = self.held.take() else {
+            return "idle".into();
+        };
+        self.undone = true;
+        self.feedback.show(State::Transcribing);
+        match held.words {
+            Words::Recorded(take, undo) => {
+                let _ = undo.send(());
+                self.phase = Phase::Recognising(take);
+            }
+            Words::Recognised(take, None) => self.phase = Phase::Recognising(take),
+            Words::Recognised(_, Some(words)) => self.heard(words),
+            Words::Streaming(take, None) => self.phase = Phase::Streaming(take),
+            Words::Streaming(take, Some(words)) => self.stream_heard(take, words),
+        }
+        "recognising".into()
+    }
+
     fn discard_recording(&mut self) {
         if let Phase::Listening(recording, _) = std::mem::replace(&mut self.phase, Phase::Idle) {
             recording.cancel();
@@ -332,6 +457,8 @@ impl Daemon {
     }
 
     fn listen(&mut self, hands_free: bool) -> String {
+        self.held = None;
+        self.undone = false;
         if self
             .config
             .switches
@@ -359,8 +486,8 @@ impl Daemon {
         if streaming && let Some(runtime) = self.config.runtime.parent() {
             match streaming::Control::connect(runtime, hands_free, self.config.max_seconds as u8) {
                 Ok(Some((control, reader))) => {
-                    self.stream_id = self.stream_id.wrapping_add(1);
-                    let id = self.stream_id;
+                    self.take_id = self.take_id.wrapping_add(1);
+                    let id = self.take_id;
                     self.phase = Phase::Streaming(StreamingTake {
                         id,
                         started: Instant::now(),
@@ -423,28 +550,52 @@ impl Daemon {
     }
 
     fn stop(&mut self) -> String {
-        let Phase::Listening(recording, _) =
-            std::mem::replace(&mut self.phase, Phase::Recognising { discard: false })
-        else {
+        let Phase::Listening(recording, _) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return "idle".into();
         };
+        self.phase = Phase::Recognising(self.recognise(recording, None));
         self.feedback.show(State::Transcribing);
-        let config = self.config.clone();
-        let events = self.events.clone();
-        std::thread::spawn(move || {
-            let _ = events.send(Event::Heard(recognise(recording, &config)));
-        });
         "recognising".into()
     }
 
+    /// Ends `recording` and has its words sent as [`Event::Heard`], unless the returned take is
+    /// dropped before its turn. With `undone`, the audio goes nowhere until that says so.
+    fn recognise(&mut self, recording: Recording, undone: Option<Receiver<()>>) -> Spoken {
+        self.take_id = self.take_id.wrapping_add(1);
+        let id = self.take_id;
+        let audio = Arc::default();
+        let waiting = Arc::downgrade(&audio);
+        let config = self.config.clone();
+        let events = self.events.clone();
+        let recogniser = Arc::clone(&self.recogniser);
+        std::thread::spawn(move || {
+            let recorded = recording.finish();
+            let Some(audio) = waiting.upgrade() else {
+                return;
+            };
+            *lock(&audio) = Some(recorded);
+            drop(audio);
+            if undone.is_some_and(|undone| undone.recv().is_err()) {
+                return;
+            }
+            let _turn = lock(&recogniser);
+            let audio = waiting.upgrade().and_then(|audio| lock(&audio).take());
+            if let Some(audio) = audio {
+                let _ = events.send(Event::Heard(id, recognise(audio, &config)));
+            }
+        });
+        Spoken { id, _audio: audio }
+    }
+
     fn heard(&mut self, result: Result<Option<String>, Failure>) {
-        let discard = matches!(self.phase, Phase::Recognising { discard: true });
         self.phase = Phase::Idle;
-        if discard {
-            return;
-        }
+        let deliver = if self.undone {
+            Deliverer::insert
+        } else {
+            Deliverer::deliver
+        };
         let state = match result {
-            Ok(Some(text)) if !text.is_empty() => match self.deliverer.deliver(&text) {
+            Ok(Some(text)) if !text.is_empty() => match deliver(&self.deliverer, &text) {
                 Outcome::Typed => State::Inserted,
                 Outcome::Copied => State::Copied,
                 Outcome::Failed(detail) => {
@@ -473,12 +624,25 @@ impl Daemon {
             }));
             return;
         }
+        let gone = Cell::new(self.undone && !self.deliverer.present());
         let state = finish_streaming_take(
             &mut take.committed,
             &mut take.direct_typing,
             result,
-            |delta, space| self.deliverer.commit_chunk(delta, space),
-            |text| self.deliverer.copy_only(text),
+            |delta, space| {
+                if gone.get() {
+                    return Outcome::Failed(GONE.to_owned());
+                }
+                let outcome = self.deliverer.commit_chunk(delta, space);
+                gone.set(self.undone && outcome != Outcome::Typed);
+                outcome
+            },
+            |text| {
+                if gone.get() {
+                    return Outcome::Failed(GONE.to_owned());
+                }
+                self.deliverer.copy_only(text)
+            },
         );
         match state {
             Ok(state) => self.feedback.show(state),
@@ -546,7 +710,7 @@ fn finish_streaming_take(
     }
 }
 
-fn needs_space_before(text: &str) -> bool {
+pub(crate) fn needs_space_before(text: &str) -> bool {
     text.chars()
         .next()
         .is_some_and(|c| !c.is_whitespace() && !".,;:!?)]}%…".contains(c))
@@ -690,8 +854,12 @@ fn commit_streaming_delta(take: &mut StreamingTake, deliverer: &Deliverer, flush
     }
 }
 
-fn recognise(recording: Recording, config: &Config) -> Result<Option<String>, Failure> {
-    let bytes = recording.finish().map_err(|detail| Failure {
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn recognise(audio: Audio, config: &Config) -> Result<Option<String>, Failure> {
+    let bytes = audio.map_err(|detail| Failure {
         state: State::NoMicrophone,
         detail,
     })?;
@@ -724,7 +892,55 @@ fn recognise(recording: Recording, config: &Config) -> Result<Option<String>, Fa
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, State, StreamingDelta, finish_streaming_take, streaming_delta};
+    use super::*;
+
+    #[test]
+    fn a_cancelled_take_can_be_undone_until_the_session_locks() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let socket =
+            std::env::temp_dir().join(format!("dictation-undo-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let locked = Arc::new(AtomicBool::new(false));
+        let lock = Arc::clone(&locked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 64]);
+                let _ = write!(stream, "{{\"locked\":{}}}", lock.load(Ordering::SeqCst));
+            }
+        });
+        let daemon = |undo| {
+            let config = Config::from_parts(std::path::Path::new("/nonexistent"), None).unwrap();
+            let deliverer = Deliverer::aimed_at("0x1", socket.clone());
+            let mut daemon = Daemon::new(config, deliverer, std::sync::mpsc::channel().0);
+            let (observer, stream) = UnixStream::pair().unwrap();
+            daemon.feedback.subscribe(stream, undo);
+            daemon.phase = Phase::Recognising(Spoken {
+                id: 1,
+                _audio: Arc::default(),
+            });
+            (daemon, observer)
+        };
+
+        let (mut plain, _observer) = daemon(false);
+        assert_eq!(plain.command(Command::Cancel), "idle");
+        assert_eq!(plain.command(Command::Undo), "idle");
+
+        let (mut daemon, _observer) = daemon(true);
+        assert_eq!(daemon.command(Command::Cancel), "cancelled");
+        assert_eq!(daemon.command(Command::Undo), "recognising");
+        assert!(matches!(&daemon.phase, Phase::Recognising(take) if take.id == 1) && daemon.undone);
+
+        daemon.command(Command::Cancel);
+        locked.store(true, Ordering::SeqCst);
+        assert_eq!(daemon.command(Command::Undo), "idle");
+        assert!(daemon.held.is_none());
+        let _ = std::fs::remove_file(&socket);
+    }
 
     #[test]
     fn streaming_delta_never_duplicates_committed_words() {

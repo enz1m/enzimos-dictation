@@ -78,7 +78,7 @@ impl Config {
         Ok(config)
     }
 
-    fn from_parts(runtime: &Path, file: Option<&Path>) -> Result<Self, String> {
+    pub(crate) fn from_parts(runtime: &Path, file: Option<&Path>) -> Result<Self, String> {
         let own = runtime.join("enzimos-dictation");
         let mut config = Self {
             control: own.join("control.sock"),

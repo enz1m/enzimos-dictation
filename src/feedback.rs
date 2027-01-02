@@ -9,6 +9,8 @@ pub(crate) enum State {
     DownloadSpeech,
     Listening,
     Transcribing,
+    /// Cancelled, and undo can still finish it.
+    Cancelled,
     Inserted,
     Copied,
     NoMicrophone,
@@ -19,9 +21,10 @@ pub(crate) enum State {
 }
 
 impl State {
-    fn line(self) -> &'static [u8] {
+    fn line(self, undo: bool) -> &'static [u8] {
         match self {
-            Self::Idle => b"idle\n",
+            Self::Cancelled if undo => b"cancelled\n",
+            Self::Idle | Self::Cancelled => b"idle\n",
             Self::Permission => b"permission\n",
             Self::DownloadSpeech => b"download-speech\n",
             Self::Listening => b"listening\n",
@@ -39,13 +42,14 @@ impl State {
     fn transient(self) -> bool {
         !matches!(
             self,
-            Self::Idle | Self::Permission | Self::Listening | Self::Transcribing
+            Self::Idle | Self::Permission | Self::Listening | Self::Transcribing | Self::Cancelled
         )
     }
 }
 
 pub(crate) struct Feedback {
-    observers: Vec<UnixStream>,
+    /// Each observer, and whether it knows [`State::Cancelled`].
+    observers: Vec<(UnixStream, bool)>,
     state: State,
     changed: Instant,
 }
@@ -61,8 +65,8 @@ impl Default for Feedback {
 }
 
 impl Feedback {
-    pub(crate) fn subscribe(&mut self, mut stream: UnixStream) {
-        self.observers.retain_mut(|observer| {
+    pub(crate) fn subscribe(&mut self, mut stream: UnixStream, undo: bool) {
+        self.observers.retain_mut(|(observer, _)| {
             observer
                 .read(&mut [0])
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
@@ -75,27 +79,33 @@ impl Feedback {
             };
         if self.observers.len() < 8
             && stream.set_nonblocking(true).is_ok()
-            && stream.write_all(state.line()).is_ok()
+            && stream.write_all(state.line(undo)).is_ok()
         {
-            self.observers.push(stream);
+            self.observers.push((stream, undo));
         }
     }
 
     pub(crate) fn show(&mut self, state: State) {
         self.state = state;
         self.changed = Instant::now();
-        self.publish(state.line());
+        self.publish(|undo| state.line(undo));
     }
 
     pub(crate) fn level(&mut self, level: u8) {
         if !self.observers.is_empty() {
-            self.publish(format!("level {level}\n").as_bytes());
+            let line = format!("level {level}\n");
+            self.publish(|_| line.as_bytes());
         }
     }
 
-    fn publish(&mut self, line: &[u8]) {
+    /// Whether anyone is there to offer the undo.
+    pub(crate) fn offers_undo(&self) -> bool {
+        self.observers.iter().any(|(_, undo)| *undo)
+    }
+
+    fn publish<'a>(&mut self, line: impl Fn(bool) -> &'a [u8]) {
         // A stalled observer cannot delay capture or keep a partial line in the stream.
         self.observers
-            .retain_mut(|stream| stream.write_all(line).is_ok());
+            .retain_mut(|(stream, undo)| stream.write_all(line(*undo)).is_ok());
     }
 }
